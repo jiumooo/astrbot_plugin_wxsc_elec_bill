@@ -69,7 +69,7 @@ def _dec_long(b64):
     return out.decode("utf-8", "replace")
 
 
-def call(path, payload, timeout=15):
+def call(path, payload, timeout=8):
     biz = _enc_long(json.dumps(payload, separators=(",", ":")).encode())
     ts = int(time.time() * 1000)
     rid = format(int(str(random.randint(100, 999)) + str(ts)), "x")

@@ -24,6 +24,7 @@ import logging
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from datetime import date, datetime, timedelta
 
@@ -41,17 +42,20 @@ PLUGIN_NAME = "astrbot_plugin_wxsc_elec_bill"
 
 
 class _RingHandler(logging.Handler):
-    """把本插件自己的日志收进内存环形缓冲，供控制台「运行日志」查看。
+    """把本插件自己的日志收进内存环形缓冲，并追加写一份到插件自己的数据目录。
 
     只收名字带插件名、或正文带 [电费] 前缀的记录，避免混入其它插件。
 
-    只读旁路：不改日志级别、不写文件、不发网络请求，也不触碰 AstrBot 的全局日志
-    配置。它只是挂在插件 logger 上的一个采集器，重载插件时会被主动摘掉。
+    旁路性质：不改日志级别、不发网络请求、不触碰 AstrBot 的全局日志配置，也不
+    改动其它任何文件；唯一的写操作是往 data/plugin_data/<插件名>/runlog.jsonl
+    追加一行 JSON，为的是重载或重启后仍能回看之前发生过什么。重载插件时会主动
+    摘掉旧 handler，避免越挂越多。
     """
 
-    def __init__(self, buf):
+    def __init__(self, buf, path=None):
         logging.Handler.__init__(self)
         self.buf = buf
+        self.path = path
         self.setFormatter(logging.Formatter("%(message)s"))
 
     def emit(self, record):
@@ -60,17 +64,41 @@ class _RingHandler(logging.Handler):
             msg = self.format(record)
             if PLUGIN_NAME not in name and "[电费]" not in msg:
                 return
-            self.buf.append({
+            row = {
                 "t": time.strftime("%Y-%m-%d %H:%M:%S",
                                    time.localtime(record.created)),
                 "lv": str(record.levelname or "INFO").upper(),
                 "line": int(getattr(record, "lineno", 0) or 0),
                 "msg": msg,
-            })
+            }
+            self.buf.append(row)
+            self._sink(row)
         except Exception:  # noqa: BLE001
             pass
 
-PLUGIN_VERSION = "3.1.4"
+    def _sink(self, row):
+        """追加一行到 runlog.jsonl；超过 2MB 先滚动成 .1，只留最近两代。"""
+        p = self.path
+        if not p:
+            return
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) > 2 * 1024 * 1024:
+                bak = p + ".1"
+                try:
+                    if os.path.exists(bak):
+                        os.remove(bak)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    os.replace(p, bak)
+                except Exception:  # noqa: BLE001
+                    pass
+            with io.open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+PLUGIN_VERSION = "3.1.7"
 DISPLAY_NAME = "无锡科技职业技术学院电费查询"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -85,7 +113,7 @@ DATASOURCE_DEFAULT = "cg1_1"
 
 CONF_KEYS = (
     "loudong_no", "room_no",
-    "notify_enable", "notify_times", "notify_targets",
+    "notify_enable", "notify_times", "notify_targets", "notify_rules",
     "recharge_watch", "recharge_interval", "low_threshold",
     "sample_interval",
     "show_left", "show_delta", "show_total", "show_forecast",
@@ -190,14 +218,22 @@ class ElecBillPlugin(Star):
         self._sent = {}
         self._last_watch = 0.0
         self._last_sample = 0.0
+        self._watch_fail = 0
+        self._watch_last = {}    # v3.1.7: 每条充值监控规则上次检查时间（规则 id -> ts）
+        self._watch_fails = {}   # v3.1.7: 每条充值监控规则连续失败次数（规则 id -> n）
+        self._warn_ts = {}
         self._task = None
         self._warm_task = None
+        self._exec = None   # v3.1.6: 专用线程池（首次使用时创建）
         self._notes_cache = None
         self._tree_cache = {"ts": 0.0, "rows": []}
         self._log_buf = deque(maxlen=600)
+        self._log_file = os.path.join(self.data_dir, "runlog.jsonl")
+        self._log_load()
         self._notice_file = os.path.join(self.data_dir, "notices.json")
         self._notice_buf = deque(maxlen=200)
         self._sample_file = os.path.join(self.data_dir, "samples.json")
+        self._snap_file = os.path.join(self.data_dir, "snapshot.json")
         self._samples = []
         self._sample_load()
         self._notice_load()
@@ -214,6 +250,7 @@ class ElecBillPlugin(Star):
     def _register_apis(self):
         table = [
             ("/overview", self.api_overview, ["GET"]),
+            ("/snapshot", self.api_snapshot, ["GET"]),
             ("/settings", self.api_settings, ["POST"]),
             ("/rooms", self.api_rooms, ["GET"]),
             ("/data", self.api_data, ["GET"]),
@@ -333,30 +370,89 @@ class ElecBillPlugin(Star):
             rn = str(self._c("room_no", "") or "").strip()
             if not (ln and rn):
                 raise RuntimeError("还没设置楼栋号和房间号，请到插件设置或 Web 控制台里选择")
-            room = ec.resolve_room(self._xiaoqu(), self._datasource(), ln, rn, "", "")
+            lid, rid = "", ""
+            cached = self._load_room_ids()
+            if (cached.get("loudong_no") == ln and cached.get("room_no") == rn
+                    and cached.get("loudong_id") and cached.get("room_id")):
+                # 选过房间后直接用缓存的 ID，不再拉全校房间列表
+                lid = str(cached["loudong_id"])
+                rid = str(cached["room_id"])
+            room = ec.resolve_room(self._xiaoqu(), self._datasource(), ln, rn, lid, rid)
+            if not room.get("loudongName"):
+                # 走缓存 ID 时平台没返回名字，用配置里的楼栋/房间号补回去供展示
+                try:
+                    room["loudongName"] = "%d号楼" % int(ln)
+                except Exception:  # noqa: BLE001
+                    room["loudongName"] = str(ln)
+                room["roomName"] = "%s%s" % (ln, rn)
             self._room_cache = room
+            if not (lid and rid):
+                self._save_room_ids(ln, rn, room)
             return room
 
+    def _room_ids_file(self):
+        return os.path.join(self.data_dir, "room_ids.json")
+
+    def _load_room_ids(self):
+        """读上次解析好的楼栋/房间 ID；读不到返回空字典。"""
+        try:
+            with open(self._room_ids_file(), encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _save_room_ids(self, ln, rn, room):
+        """把解析结果落盘，下次启动/超时重解析时直接用 ID，省掉一次全量拉取。"""
+        try:
+            with open(self._room_ids_file(), "w", encoding="utf-8") as f:
+                json.dump({"loudong_no": ln, "room_no": rn,
+                           "loudong_id": room.get("loudongId", ""),
+                           "room_id": room.get("roomId", "")}, f, ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[电费] 房间ID缓存写入失败（不影响使用）: %s", e)
+
     @staticmethod
-    def _fetch_recharge(room, tries=2):
-        """拉充值记录，超时自动重试一次（平台偶发慢响应）。"""
+    def _fetch_recharge(room, tries=1):
+        """拉充值记录，超时自动重试一次（平台偶发慢响应）。
+
+        单次尝试失败只记 INFO，整轮失败才由调用方记一条 WARNING，
+        避免一次网络抖动刷出三四条告警。
+        """
         last = None
         for i in range(tries):
             try:
                 return ec.fetch_recharge(room)
             except Exception as e:  # noqa: BLE001
                 last = e
-                logger.warning("[电费] 拉取充值记录失败（第 %d 次）：%s", i + 1, e)
+                logger.info("[电费] 拉取充值记录失败（第 %d/%d 次）：%s", i + 1, tries, e)
                 if i + 1 < tries:
-                    time.sleep(1.2)
+                    time.sleep(1.5)
         raise last
 
     async def _room_async(self):
         """把可能阻塞的房间解析丢到工作线程，事件循环不受影响。"""
-        return await asyncio.to_thread(self._room)
+        return await self._run(self._room)
 
     async def _where_async(self):
-        return await asyncio.to_thread(self._where)
+        return await self._run(self._where)
+
+    def _executor(self):
+        """v3.1.6: 电费插件专用线程池（最多 3 个线程）。
+
+        asyncio.to_thread 用的是全局默认线程池（只有 8 个线程），
+        被平台/AstrBot 其它调用共享；电费查询放到自己的池里，
+        既不占别人的线程，也不会被别人的慢调用拖住。
+        """
+        if getattr(self, "_exec", None) is None:
+            self._exec = ThreadPoolExecutor(max_workers=3,
+                                            thread_name_prefix="elec")
+        return self._exec
+
+    async def _run(self, fn, *args):
+        """v3.1.6: 把同步网络调用丢进专用线程池，事件循环绝不阻塞。"""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor(), fn, *args)
 
     def _where(self):
         """房间中文描述。**绝不触发网络**：缓存未命中时用配置直接拼。
@@ -731,6 +827,29 @@ class ElecBillPlugin(Star):
         return out
 
     # ------------------------------------------------------------ 运行日志
+    def _log_load(self):
+        """启动时把上次进程留下的日志读回内存，最多 600 条。"""
+        try:
+            p = self._log_file
+            if not os.path.isfile(p):
+                return
+            rows = []
+            with io.open(p, "r", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        r = json.loads(ln)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if isinstance(r, dict) and r.get("t"):
+                        rows.append(r)
+            for r in rows[-600:]:
+                self._log_buf.append(r)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _attach_log_ring(self):
         """挂上日志环形缓冲；重载插件时先摘掉旧 handler，避免越挂越多。"""
         try:
@@ -740,7 +859,7 @@ class ElecBillPlugin(Star):
                         logger.removeHandler(h)
                     except Exception:  # noqa: BLE001
                         pass
-            hd = _RingHandler(self._log_buf)
+            hd = _RingHandler(self._log_buf, self._log_file)
             hd._wxsc_ring = True
             logger.addHandler(hd)
         except Exception as e:  # noqa: BLE001
@@ -985,7 +1104,7 @@ class ElecBillPlugin(Star):
                 rng = str((q.get("range") if q is not None else "") or "")
             except Exception:  # noqa: BLE001
                 rng = ""
-            return self._ok(await asyncio.to_thread(self._trend_sync, rng))
+            return self._ok(await self._run(self._trend_sync, rng))
         except Exception as e:  # noqa: BLE001
             logger.error("[电费] trend 失败: %s", e)
             return self._err("读取趋势失败：%s" % e)
@@ -1008,6 +1127,8 @@ class ElecBillPlugin(Star):
             nt.reverse()
             return self._ok({"logs": logs, "counts": cnt, "notices": nt,
                              "noticeTotal": len(self._notice_buf),
+                             "logFile": self._log_file,
+                             "persist": True,
                              "version": PLUGIN_VERSION})
         except Exception as e:  # noqa: BLE001
             logger.error("[电费] runlog 失败: %s", e)
@@ -1072,6 +1193,79 @@ class ElecBillPlugin(Star):
                                      method="POST", headers=headers)
         with urllib.request.urlopen(req, timeout=15) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
+
+
+    # ------------------------------------------------ wechat_native 会话列表
+    def _wechat_native_sessions(self, p, pid):
+        """读 wechat_native 平台配置，走它的本地 HTTP 接口列群/好友。
+
+        该适配器是「个人微信原生接入」，没有 OneBot 的 bot.call_action，
+        会话 ID 形如 account|group|123@chatroom|sender，推送时要原样带进 UMO。
+        失败一律返回空列表，绝不抛异常影响其它平台。
+        """
+        import urllib.parse
+        import urllib.request
+
+        out_g, out_f = [], []
+        try:
+            cfg = getattr(p, "config", None) or {}
+            if not isinstance(cfg, dict):
+                cfg = {}
+            base = str(cfg.get("server_url") or "").strip().rstrip("/")
+            acc = str(cfg.get("account_id") or "").strip()
+            tok = str(cfg.get("token") or "").strip()
+            tf = str(cfg.get("token_file") or "").strip()
+            if not tok and tf:
+                try:
+                    with io.open(tf, "r", encoding="utf-8") as f:
+                        tok = f.read(8193).strip()
+                except Exception:  # noqa: BLE001
+                    tok = ""
+            if not base or not acc or not tok:
+                return [], []
+            prefix = "%s/v1/accounts/%s" % (base, urllib.parse.quote(acc, safe=""))
+            hdr = {"Authorization": "Bearer " + tok}
+
+            def _get(path, params):
+                q = urllib.parse.urlencode(params or {})
+                url = prefix + path + (("?" + q) if q else "")
+                req = urllib.request.Request(url, headers=hdr)
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    return json.loads(r.read(65536).decode("utf-8", "replace"))
+
+            try:
+                page = _get("/groups", {"limit": "200", "search": ""})
+                for g in (page.get("items") or []):
+                    if not isinstance(g, dict):
+                        continue
+                    tid = str(g.get("threadId") or g.get("groupId")
+                              or g.get("id") or g.get("roomId") or "").strip()
+                    if not tid:
+                        continue
+                    if "@chatroom" not in tid:
+                        tid = tid + "@chatroom"
+                    umo = "%s:GroupMessage:%s|group|%s" % (pid, acc, tid)
+                    nm = g.get("name") or g.get("displayName") or tid
+                    out_g.append((umo, str(nm), g.get("memberCount")))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                page = _get("/contacts", {"limit": "200", "relation": "friend"})
+                for c in (page.get("items") or []):
+                    if not isinstance(c, dict):
+                        continue
+                    uid = str(c.get("username") or c.get("wxid") or "").strip()
+                    if not uid:
+                        continue
+                    umo = "%s:FriendMessage:%s|private|%s" % (pid, acc, uid)
+                    nm = (c.get("displayName") or c.get("remark")
+                          or c.get("nickname") or uid)
+                    out_f.append((umo, str(nm), None))
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            return [], []
+        return out_g, out_f
 
     # ------------------------------------------------------------ 数据行
     def summary_rows(self, items):
@@ -1372,6 +1566,13 @@ class ElecBillPlugin(Star):
             if task:
                 task.cancel()
                 setattr(self, attr, None)
+        ex = getattr(self, "_exec", None)
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False)
+            except Exception:  # noqa: BLE001
+                pass
+            self._exec = None
 
     async def _warmup(self):
         """启动时在线程里预解析房间，让首次查询直接命中缓存。
@@ -1381,7 +1582,7 @@ class ElecBillPlugin(Star):
         """
         await asyncio.sleep(3)
         try:
-            await asyncio.to_thread(self._room)
+            await self._run(self._room)
             logger.info("[电费] 房间已就绪：%s", self._where())
         except asyncio.CancelledError:
             return
@@ -1399,38 +1600,163 @@ class ElecBillPlugin(Star):
                 logger.error("[电费] 后台任务异常: %s", e)
             await asyncio.sleep(20)
 
+    @staticmethod
+    def _rule_int(v, default=600, min_v=60):
+        """v3.1.7: 规则整数字段容错解析（非法值不连累整份规则，过小值兜底到 min_v）。"""
+        try:
+            n = int(float(str(v).strip()))
+        except Exception:  # noqa: BLE001
+            return default
+        return n if n >= min_v else min_v
+
+    @staticmethod
+    def _rule_targets(it):
+        """v3.1.7: 规则自带的推送目标（list 或逗号分隔串），去重去空，空=沿用全局目标。"""
+        tg = it.get("targets")
+        if isinstance(tg, str):
+            tg = tg.replace("，", ",").replace(";", ",").split(",")
+        if not isinstance(tg, (list, tuple)):
+            return []
+        out = []
+        for x in tg:
+            s = str(x or "").strip()
+            if s and s not in out:
+                out.append(s)
+        return out
+
+    def _notify_rules(self):
+        """v3.1.6: 推送规则列表（notify_rules = JSON 字符串）。
+
+        v3.1.7: 每条规则可带自己的 targets（推送目标列表），留空则沿用全局
+        notify_targets；单条规则字段容错解析，不因一条坏数据丢掉全部规则。
+        未配置时按旧配置（notify_enable / notify_times / recharge_watch /
+        recharge_interval）推导，保证老配置升级后行为不变。
+        """
+        raw = self._c("notify_rules", "")
+        try:
+            if isinstance(raw, str) and raw.strip():
+                arr = json.loads(raw)
+                if isinstance(arr, list):
+                    out = []
+                    ids = set()
+                    for it in arr:
+                        if not isinstance(it, dict):
+                            continue
+                        kind = "watch" if str(it.get("kind") or "") == "watch" else "daily"
+                        base = str(it.get("id") or kind)
+                        rid, n = base, 2
+                        while rid in ids:
+                            rid = "%s-%d" % (base, n)
+                            n += 1
+                        ids.add(rid)
+                        r = {"id": rid,
+                             "name": str(it.get("name") or ""),
+                             "kind": kind,
+                             "enable": _as_bool(it.get("enable", True)),
+                             "targets": self._rule_targets(it)}
+                        if kind == "watch":
+                            r["interval"] = self._rule_int(it.get("interval"), 600, 60)
+                        else:
+                            ts = []
+                            traw = it.get("times")
+                            if isinstance(traw, str):
+                                traw = traw.split(",")
+                            if not isinstance(traw, (list, tuple)):
+                                traw = []
+                            for p in traw:
+                                hh, sep, mm = str(p or "").strip().partition(":")
+                                hh, mm = hh.strip(), mm.strip()
+                                if sep and hh.isdigit() and mm.isdigit():
+                                    h, m = int(hh), int(mm)
+                                    if 0 <= h <= 23 and 0 <= m <= 59:
+                                        ts.append("%02d:%02d" % (h, m))
+                            r["times"] = sorted(set(ts))
+                        out.append(r)
+                    return out
+        except Exception:  # noqa: BLE001
+            pass
+        out = []
+        times = _times(self._c("notify_times", "08:00,20:00"))
+        if times:
+            out.append({"id": "daily", "name": "每日日报", "kind": "daily",
+                        "enable": _as_bool(self._c("notify_enable", True)),
+                        "times": list(times), "targets": []})
+        out.append({"id": "watch", "name": "充值变动监控", "kind": "watch",
+                    "enable": _as_bool(self._c("recharge_watch", True)),
+                    "interval": self._rule_int(self._c("recharge_interval", 600), 600, 60),
+                    "targets": []})
+        return out
+
     async def _tick(self):
         self._cfg_refresh()
         now = datetime.now()
         today = now.strftime("%Y-%m-%d")
         hm = now.strftime("%H:%M")
 
-        if _as_bool(self._c("notify_enable", True)) and self._targets():
-            slots = _times(self._c("notify_times", "08:00,20:00"))
-            done = self._sent.setdefault(today, [])
-            if hm in slots and hm not in done:
-                try:
-                    await self._send_report()
-                    done.append(hm)
-                except Exception as e:  # noqa: BLE001
-                    logger.error("[电费] %s 定时推送失败: %s", hm, e)
+        rules = self._notify_rules()
+        done = self._sent.setdefault(today, [])
+        for r in rules:
+            if r.get("kind") == "watch" or not r.get("enable"):
+                continue
+            if hm not in (r.get("times") or []):
+                continue
+            if (hm + "|" + r["id"]) in done:
+                continue
+            tg = r.get("targets") or self._targets()
+            if not tg:
+                continue
+            try:
+                await self._send_report(targets=tg)
+                done.append(hm + "|" + r["id"])
+            except Exception as e:  # noqa: BLE001
+                logger.error("[电费] %s 定时推送失败: %s", hm, e)
 
-        if _as_bool(self._c("recharge_watch", True)) and self._targets():
-            gap = int(self._c("recharge_interval", 300))
-            if time.time() - self._last_watch >= gap:
-                self._last_watch = time.time()
+        if not isinstance(getattr(self, "_watch_last", None), dict):
+            self._watch_last = {}
+        if not isinstance(getattr(self, "_watch_fails", None), dict):
+            self._watch_fails = {}
+        for r in rules:
+            if r.get("kind") != "watch" or not r.get("enable"):
+                continue
+            tg = r.get("targets") or self._targets()
+            if not tg:
+                continue
+            rid = str(r.get("id") or "watch")
+            gap = int(r.get("interval") or self._c("recharge_interval", 600))
+            fails = int(self._watch_fails.get(rid, 0) or 0)
+            if fails > 0:
+                # 连续失败时指数退避：300 → 600 → 1200 → 2400 → 4800 秒
+                gap = gap * (2 ** min(fails, 4))
+            if time.time() - float(self._watch_last.get(rid, 0.0)) >= gap:
+                self._watch_last[rid] = time.time()
                 try:
-                    await self._watch_recharge()
+                    await self._watch_recharge(targets=tg, rule_id=rid)
+                    self._watch_fails[rid] = 0
                 except Exception as e:  # noqa: BLE001
-                    logger.error("[电费] 充值监控异常: %s", e)
+                    self._watch_fails[rid] = fails + 1
+                    if self._warn_once("watch:" + rid):
+                        logger.warning(
+                            "[电费] 充值监控[%s]本轮失败（连续 %d 次，约 %d 秒后再试）：%s",
+                            rid, fails + 1, gap, e)
 
         gap_s = int(self._c("sample_interval", 1800))
         if gap_s > 0 and time.time() - self._last_sample >= gap_s:
             self._last_sample = time.time()
             try:
-                await asyncio.to_thread(self._sample_poll)
+                await self._run(self._sample_poll)
             except Exception as e:  # noqa: BLE001
-                logger.warning("[电费] 定时采样失败（不影响推送）: %s", e)
+                if self._warn_once("sample"):
+                    logger.warning("[电费] 定时采样失败（不影响推送）: %s", e)
+
+    def _warn_once(self, key, gap=300):
+        """同类告警 gap 秒内只记一次，避免网络抖动把日志刷满。"""
+        now = time.time()
+        if not isinstance(getattr(self, "_warn_ts", None), dict):
+            self._warn_ts = {}
+        if now - self._warn_ts.get(key, 0.0) < gap:
+            return False
+        self._warn_ts[key] = now
+        return True
 
     def _load_state(self):
         try:
@@ -1443,21 +1769,56 @@ class ElecBillPlugin(Star):
         with open(self.state_file, "w", encoding="utf-8") as f:
             json.dump(st, f, ensure_ascii=False)
 
+    def _report_from_snapshot(self, max_age=1800):
+        """v3.1.6: 30 分钟内生成过的日报正文直接复用，推送不用再等一次查询。"""
+        try:
+            got = self._snap_load().get("report") or {}
+            ts = float(got.get("ts") or 0)
+            text = str(got.get("text") or "")
+            if text and ts and 0 <= time.time() - ts <= max_age:
+                return text
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
     async def _send_report(self, targets=None):
-        msg, meta = await asyncio.to_thread(self._report_text, {})
+        msg = self._report_from_snapshot()
+        if msg is None:
+            msg, meta = await self._run(self._report_text, {})
+            self._snap_save("report", {"text": msg, "meta": meta,
+                                       "ts": int(time.time())})
         sent_to = list(targets) if targets else self._targets()
         await self._send(msg, targets=sent_to, kind="日报")
         logger.info("[电费] 日报已推送 %d 个目标", len(sent_to))
         return msg
 
-    async def _watch_recharge(self, only_buyers=None):
-        room = await asyncio.to_thread(self._room)
-        items = await asyncio.to_thread(self._fetch_recharge, room)
+    async def _watch_recharge(self, only_buyers=None, targets=None, rule_id=None):
+        room = await self._run(self._room)
+        items = await self._run(self._fetch_recharge, room)
         recnos = [r["recNo"] for r in items]
         st = self._load_state()
-        seen = st.get("seen")
+        seen_by = st.get("seen_by")
+        if not isinstance(seen_by, dict):
+            seen_by = {}
+        rk = str(rule_id or "")
+        if rk:
+            if rk in seen_by:
+                seen = seen_by[rk]
+            elif rk == "watch" and st.get("seen") is not None:
+                seen = st.get("seen")
+            else:
+                seen = None
+        else:
+            seen = st.get("seen")
+        if seen is not None and not isinstance(seen, (list, tuple)):
+            seen = None
         if seen is None:
-            st["seen"] = recnos[-500:]
+            base = recnos[-500:]
+            if rk:
+                seen_by[rk] = base
+                st["seen_by"] = seen_by
+            else:
+                st["seen"] = base
             st["ts"] = _now_ts()
             self._save_state(st)
             logger.info("[电费] 充值监控基线建立 %d 条", len(recnos))
@@ -1467,14 +1828,19 @@ class ElecBillPlugin(Star):
         if not fresh:
             return []
         fresh.sort(key=lambda r: r["time"])
-        info = await asyncio.to_thread(ec.query_room, room)
+        info = await self._run(ec.query_room, room)
+        tg = list(targets) if targets else self._targets()
         sent = []
         for r in fresh:
             if only_buyers and str(r["buyer"]) not in only_buyers:
                 continue
-            await self._send(self.build_recharge_msg(r, info), kind="充值提醒")
+            await self._send(self.build_recharge_msg(r, info), targets=tg, kind="充值提醒")
             sent.append(r)
-        st["seen"] = recnos[-500:]
+        tail = recnos[-500:]
+        if rk:
+            seen_by[rk] = tail
+            st["seen_by"] = seen_by
+        st["seen"] = tail
         st["ts"] = _now_ts()
         self._save_state(st)
         logger.info("[电费] 充值提醒推送 %d 笔", len(sent))
@@ -1552,7 +1918,7 @@ class ElecBillPlugin(Star):
     async def cmd_elec(self, event: AstrMessageEvent):
         """查询电费余额与用电量"""
         try:
-            text = await asyncio.to_thread(self._elec_text)
+            text = await self._run(self._elec_text)
         except Exception as e:  # noqa: BLE001
             yield event.plain_result("查询失败：%s" % e)
             return
@@ -1589,11 +1955,45 @@ class ElecBillPlugin(Star):
             data["balanceError"] = str(e)
         return data
 
+    def _snap_load(self):
+        """读取上次成功的结果快照；失败一律返回空字典，绝不影响主流程。"""
+        try:
+            if os.path.isfile(self._snap_file):
+                with open(self._snap_file, "r", encoding="utf-8") as fh:
+                    got = json.load(fh)
+                if isinstance(got, dict):
+                    return got
+        except Exception:  # noqa: BLE001
+            pass
+        return {}
+
+    def _snap_save(self, key, value):
+        """把某个接口的成功结果并入快照（原子替换，失败静默）。"""
+        try:
+            data = self._snap_load()
+            data[key] = value
+            data["ts"] = int(time.time())
+            tmp = self._snap_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            os.replace(tmp, self._snap_file)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def api_snapshot(self):
+        """控制台首屏缓存：只读本地快照，不发任何网络请求。"""
+        try:
+            return self._ok(self._snap_load())
+        except Exception as e:  # noqa: BLE001
+            return self._err("读取缓存失败：%s" % e)
+
     async def api_overview(self):
         """控制台首屏：设置 + 房间 + 电量（全量/按默认开始时间）+ 默认范围。"""
         try:
             self._cfg_refresh()
-            return self._ok(await asyncio.to_thread(self._overview_sync))
+            snap = await self._run(self._overview_sync)
+            self._snap_save("overview", snap)
+            return self._ok(snap)
         except Exception as e:  # noqa: BLE001
             logger.error("[电费] overview 失败: %s", e)
             return self._err("读取概览失败：%s" % e)
@@ -1606,7 +2006,7 @@ class ElecBillPlugin(Star):
             d0 = self._default_start()
             if d0:
                 start = d0.strftime("%Y-%m-%d %H:%M:%S")
-            return self._ok(await asyncio.to_thread(self._money_stat, start))
+            return self._ok(await self._run(self._money_stat, start))
         except Exception as e:  # noqa: BLE001
             logger.error("[电费] money 失败: %s", e)
             return self._ok({"ready": False, "reason": "error", "message": str(e)})
@@ -1641,11 +2041,13 @@ class ElecBillPlugin(Star):
         try:
             self._cfg_refresh()
             force = str(request.query.get("force") or "") in ("1", "true", "yes")
-            tree = await asyncio.to_thread(self._room_tree, force)
-            return self._ok({"loudongs": tree,
-                             "current": {"loudong_no": self._c("loudong_no", ""),
-                                         "room_no": self._c("room_no", "")},
-                             "count": sum(len(g["rooms"]) for g in tree)})
+            tree = await self._run(self._room_tree, force)
+            snap = {"loudongs": tree,
+                    "current": {"loudong_no": self._c("loudong_no", ""),
+                                "room_no": self._c("room_no", "")},
+                    "count": sum(len(g["rooms"]) for g in tree)}
+            self._snap_save("rooms", snap)
+            return self._ok(snap)
         except Exception as e:  # noqa: BLE001
             return self._err("拉取楼栋/房间列表失败：%s" % e)
 
@@ -1653,20 +2055,22 @@ class ElecBillPlugin(Star):
         try:
             start = request.query.get("start") or ""
             end = request.query.get("end") or ""
-            room = await asyncio.to_thread(self._room)
-            items = await asyncio.to_thread(self._fetch_recharge, room)
+            room = await self._run(self._room)
+            items = await self._run(self._fetch_recharge, room)
             sel = self._filter(items, start, end)
             detail = [{"time": r["time"], "amt": round(r["amt"], 2),
                        "buyer": r["buyer"], "label": self._label(r["buyer"]),
                        "recNo": r["recNo"], "outNo": r["outNo"]}
                       for r in sorted(sel, key=lambda x: x["time"], reverse=True)]
-            return self._ok({"room": ec.describe(room),
-                             "label": self._label_text(start, end),
-                             "count": len(sel),
-                             "total": round(sum(r["amt"] for r in sel), 2),
-                             "summary": self.summary_rows(sel),
-                             "items": detail,
-                             "notes": self._notes()})
+            snap = {"room": ec.describe(room),
+                    "label": self._label_text(start, end),
+                    "count": len(sel),
+                    "total": round(sum(r["amt"] for r in sel), 2),
+                    "summary": self.summary_rows(sel),
+                    "items": detail,
+                    "notes": self._notes()}
+            self._snap_save("data", snap)
+            return self._ok(snap)
         except Exception as e:  # noqa: BLE001
             return self._err("查询失败：%s" % e)
 
@@ -1693,6 +2097,38 @@ class ElecBillPlugin(Star):
                 pid = p.meta().id
             except Exception:  # noqa: BLE001
                 continue
+            _pname = str(pid)
+            try:
+                _nm = str(getattr(p.meta(), "name", "") or "")
+                if _nm and _nm != _pname:
+                    _pname = "%s（%s）" % (_pname, _nm)
+            except Exception:  # noqa: BLE001
+                pass
+            # wechat_native：本地 HTTP 接口，没有 OneBot 的 bot.call_action
+            _sig = (str(pid) + " ")
+            try:
+                _m = p.meta()
+                _sig += "%s %s" % (getattr(_m, "name", "") or "",
+                                   getattr(_m, "description", "") or "")
+            except Exception:  # noqa: BLE001
+                pass
+            _sig = _sig.lower()
+            if "wechat" in _sig and "native" in _sig:
+                _wg, _wf = await self._run(
+                    self._wechat_native_sessions, p, pid)
+                for _umo, _nm, _cnt in _wg:
+                    if _umo not in seen:
+                        seen.add(_umo)
+                        groups.append({"umo": _umo, "name": _nm,
+                                       "count": _cnt, "type": "group",
+                                       "platform": str(pid), "platform_name": _pname})
+                for _umo, _nm, _cnt in _wf:
+                    if _umo not in seen:
+                        seen.add(_umo)
+                        friends.append({"umo": _umo, "name": _nm,
+                                        "count": _cnt, "type": "friend",
+                                        "platform": str(pid), "platform_name": _pname})
+                continue
             bot = getattr(p, "bot", None)
             if bot is None:
                 continue
@@ -1709,7 +2145,8 @@ class ElecBillPlugin(Star):
                     continue
                 seen.add(umo)
                 groups.append({"umo": umo, "name": g.get("group_name") or str(gid),
-                               "count": g.get("member_count"), "type": "group"})
+                               "count": g.get("member_count"), "type": "group",
+                               "platform": str(pid), "platform_name": _pname})
             try:
                 res2 = await bot.call_action("get_friend_list")
             except Exception:  # noqa: BLE001
@@ -1724,10 +2161,11 @@ class ElecBillPlugin(Star):
                 seen.add(umo)
                 friends.append({"umo": umo,
                                 "name": f.get("remark") or f.get("nickname") or str(uid),
-                                "count": None, "type": "friend"})
+                                "count": None, "type": "friend",
+                                "platform": str(pid), "platform_name": _pname})
         if not groups or not friends:
             try:
-                body = await asyncio.to_thread(self._napcat_call, "get_group_list", {})
+                body = await self._run(self._napcat_call, "get_group_list", {})
                 for g in (body.get("data") or []):
                     gid = g.get("group_id")
                     if gid is None:
@@ -1737,11 +2175,12 @@ class ElecBillPlugin(Star):
                         continue
                     seen.add(umo)
                     groups.append({"umo": umo, "name": g.get("group_name") or str(gid),
-                                   "count": g.get("member_count"), "type": "group"})
+                                   "count": g.get("member_count"), "type": "group",
+                               "platform": str(pid), "platform_name": _pname})
             except Exception:  # noqa: BLE001
                 pass
             try:
-                body = await asyncio.to_thread(self._napcat_call, "get_friend_list", {})
+                body = await self._run(self._napcat_call, "get_friend_list", {})
                 for f in (body.get("data") or []):
                     uid = f.get("user_id")
                     if uid is None:
@@ -1752,7 +2191,8 @@ class ElecBillPlugin(Star):
                     seen.add(umo)
                     friends.append({"umo": umo,
                                     "name": f.get("remark") or f.get("nickname") or str(uid),
-                                    "count": None, "type": "friend"})
+                                    "count": None, "type": "friend",
+                                "platform": str(pid), "platform_name": _pname})
             except Exception:  # noqa: BLE001
                 pass
         return self._ok({"configured": self._targets(),
@@ -1766,7 +2206,7 @@ class ElecBillPlugin(Star):
             start = str(body.get("start") or "")
             end = str(body.get("end") or "")
             if kind == "report":
-                msg, meta = await asyncio.to_thread(self._report_text,
+                msg, meta = await self._run(self._report_text,
                                                     body.get("opts") or {})
                 return self._ok({"kind": "report", "text": msg, "meta": meta,
                                  "targets": self._targets()})
@@ -1778,10 +2218,10 @@ class ElecBillPlugin(Star):
                 items = cache.get("items")
                 info = cache.get("info")
             else:
-                room = await asyncio.to_thread(self._room)
-                items = await asyncio.to_thread(self._fetch_recharge, room)
+                room = await self._run(self._room)
+                items = await self._run(self._fetch_recharge, room)
                 try:
-                    info = await asyncio.to_thread(ec.query_room, room)
+                    info = await self._run(ec.query_room, room)
                 except Exception as e:  # noqa: BLE001
                     # 拿不到实时电量也要能出预览，只是少一行「电量剩余」
                     logger.warning("[电费] 预览时查询电量失败（继续）: %s", e)
@@ -1936,22 +2376,22 @@ class ElecBillPlugin(Star):
             if not targets:
                 return self._err("未选择推送目标")
             if kind == "report":
-                msg, _meta = await asyncio.to_thread(self._report_text,
+                msg, _meta = await self._run(self._report_text,
                                                      body.get("opts") or {})
                 ok, fail = await self._send(msg, targets=targets, kind="日报")
                 return self._ok({"kind": "report", "sent": ok, "count": ok,
                                  "failed": fail, "targets": targets, "text": msg})
             start = str(body.get("start") or "")
             end = str(body.get("end") or "")
-            room = await asyncio.to_thread(self._room)
-            items = await asyncio.to_thread(self._fetch_recharge, room)
+            room = await self._run(self._room)
+            items = await self._run(self._fetch_recharge, room)
             sel_all = sorted(self._filter(items, start, end), key=lambda x: x["time"])
             mask = {str(x) for x in (body.get("mask") or [])}
             sel = self._pick(sel_all, body)
             if not sel:
                 return self._err("该范围内没有可推送的充值记录")
             try:
-                info = await asyncio.to_thread(ec.query_room, room)
+                info = await self._run(ec.query_room, room)
             except Exception as e:  # noqa: BLE001
                 logger.warning("[电费] 推送时查询电量失败（继续）: %s", e)
                 info = None
@@ -1965,19 +2405,28 @@ class ElecBillPlugin(Star):
                 keys = {str(x) for x in latest["recNos"]}
                 batch = [r for r in sel_all if str(r.get("recNo")) in keys]
                 if _as_bool(body.get("merge"), False):
-                    # 勾了「合并一条消息」：发合并模板（每笔只留金额/时间/订单号）
+                    # 合并：发合并模板（每笔只留金额/时间/订单号），与面板合并预览一致
                     text = self.build_merge_text(batch, start, end, mask)
-                    merged = True
-                else:
-                    # 默认：按人分组的「最近充值记录」模板
-                    text = self.build_latest_text(batch, latest.get("day") or "", mask)
-                    merged = False
-                ok, fail = await self._send(text, targets=targets, kind="充值记录")
-                return self._ok({"kind": "recharge", "mode": "latest", "merged": merged,
+                    ok, fail = await self._send(text, targets=targets, kind="充值记录")
+                    return self._ok({"kind": "recharge", "mode": "latest", "merged": True,
+                                     "mask": sorted(mask),
+                                     "count": len(batch), "sent": ok, "failed": fail,
+                                     "day": latest.get("day") or "",
+                                     "targets": targets, "text": text})
+                # 未合并：与面板逐条预览一致，每条单独发
+                ok, fail = 0, []
+                for r in batch[:50]:
+                    try:
+                        await self._send(self.build_recharge_msg(r, info, mask),
+                                         targets=targets, kind="充值提醒")
+                        ok += 1
+                    except Exception as e:  # noqa: BLE001
+                        fail.append(str(e)[:120])
+                return self._ok({"kind": "recharge", "mode": "latest", "merged": False,
                                  "mask": sorted(mask),
                                  "count": len(batch), "sent": ok, "failed": fail,
                                  "day": latest.get("day") or "",
-                                 "targets": targets, "text": text})
+                                 "targets": targets})
             merge = _as_bool(body.get("merge"), False)
             if merge:
                 text = self.build_merge_text(sel, start, end, mask)
@@ -2008,8 +2457,8 @@ class ElecBillPlugin(Star):
             buyer = body.get("buyer")
             start = str(body.get("start") or "")
             end = str(body.get("end") or "")
-            room = await asyncio.to_thread(self._room)
-            items = await asyncio.to_thread(self._fetch_recharge, room)
+            room = await self._run(self._room)
+            items = await self._run(self._fetch_recharge, room)
             sel = self._filter(items, start, end)
             if table == "person" and buyer:
                 sel = [r for r in sel if str(r["buyer"]) == str(buyer)]
@@ -2017,7 +2466,7 @@ class ElecBillPlugin(Star):
                 return self._err("该范围内没有数据")
             label = self._label_text(start, end)
             fn = self.export_md if fmt == "md" else self.export_xlsx
-            path = await asyncio.to_thread(fn, room, sel, label, table, buyer)
+            path = await self._run(fn, room, sel, label, table, buyer)
             return self._ok({"name": os.path.basename(path), "path": path,
                              "table": table, "count": len(sel)})
         except Exception as e:  # noqa: BLE001

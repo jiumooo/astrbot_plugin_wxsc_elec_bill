@@ -43,8 +43,14 @@
   "recharge_interval": {
     "description": "充值监控间隔（秒）",
     "type": "int",
-    "default": 300,
-    "hint": "默认 300 秒（5 分钟），建议不低于 60 秒，避免请求过于频繁。"
+    "default": 600,
+    "hint": "单位是秒，默认 600（10 分钟），最小 60 秒；控制台「通知设置」里按分钟填写，保存时自动换算。"
+  },
+  "notify_rules": {
+    "description": "推送规则（JSON，控制台维护）",
+    "type": "string",
+    "default": "",
+    "hint": "控制台「通知设置」里维护的推送规则列表：每条含类型（日报 / 充值监控）、时间点或间隔、各自的推送目标；留空则按上面的旧配置执行。"
   },
   "low_threshold": {
     "description": "低电量提醒阈值（度）",

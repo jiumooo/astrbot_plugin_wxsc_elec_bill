@@ -95,6 +95,11 @@
   .tg-lb{flex:0 0 76px;color:var(--muted);font-size:12.5px;line-height:2;white-space:nowrap}
   .tg-items{flex:1 1 auto;display:flex;flex-wrap:wrap;gap:0 16px;min-width:0}
   .tg-items .chk{padding:0;line-height:2}
+
+.tg-group{margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
+.tg-group:first-child{margin-top:0;padding-top:0;border-top:0}
+.tg-title{font-size:13px;font-weight:600;line-height:2;margin-bottom:2px}
+.tg-cnt{font-weight:400;font-size:12px;color:var(--muted);margin-left:8px}
 #m-buyers{gap:2px 24px;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;padding-bottom:3px}
 #m-buyers .chk{flex:0 0 auto;white-space:nowrap}
 #m-names{gap:2px 24px}
@@ -165,6 +170,20 @@
   .nt-h .pill{font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--line)}
   .nt-h .pill.ok{color:#15803d;border-color:rgba(21,128,61,.45)}
   .nt-h .pill.bad{color:#dc2626;border-color:rgba(220,38,38,.45)}
+  .rule{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:10px;background:var(--row)}
+  .rule-hd{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .rule-hd .nm{font-weight:600}
+  .rule-hd .meta{color:var(--muted);font-size:12px}
+  .rule-hd .act{margin-left:auto;display:flex;gap:6px}
+  .rule-hd .act button{padding:4px 10px;font-size:12px}
+  .rule-bd{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+  .slot{border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:150px;flex:1 1 150px;background:var(--card)}
+  .slot .t{font-weight:600;font-size:13px;font-variant-numeric:tabular-nums}
+  .slot .d{color:var(--muted);font-size:12px;margin-top:2px}
+  .slot .dot{display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:5px;vertical-align:middle}
+  .slot .dot.ok{background:var(--ok)} .slot .dot.off{background:var(--muted)}
+  .rule-edit-row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:8px}
+  .rule-edit-row>div{flex:1 1 160px;min-width:140px}
   .nt-b{border-top:1px solid var(--line);padding:8px 10px;white-space:pre-wrap;
     font-size:12px;line-height:1.6;word-break:break-word;display:none;background:var(--row)}
   .nt-row.open .nt-b{display:block}
@@ -186,7 +205,7 @@
 <body>
 <div class="wrap">
   <h1>无锡科技职业技术学院 · 电费查询</h1>
-  <div class="sub" id="verline">正在连接 AstrBot …</div>
+  <div class="sub" id="verline">正在读取本地缓存 …</div>
 
   <div class="card">
     <h2>当前房间 <span class="tag" id="roomtag">—</span></h2>
@@ -227,24 +246,24 @@
     <h2 class="foldable"><span class="caret">›</span> 通知设置</h2>
     <div class="fold-body">
     <div class="row">
-      <div><label class="f">每日推送时间（逗号分隔，24 小时制）</label><input type="text" id="f-times" placeholder="08:00,20:00"></div>
       <div><label class="f">低电量提醒阈值（度）</label><input type="number" id="f-threshold" placeholder="30" min="0"></div>
-      <div><label class="f">充值监控间隔（秒）</label><input type="number" id="f-interval" placeholder="300" min="30"></div>
     </div>
     <div style="margin-top:12px">
-      <label class="f">推送目标（可多选）</label>
-      <div class="mrow">
+      <label class="f">定时推送任务</label>
+      <div id="rules-box"></div>
+      <div class="mrow" style="margin-top:8px">
+        <button id="btn-add-rule">＋ 添加定时规则</button>
         <button id="btn-detect">检测可用会话</button>
         <span class="hint" id="detect-tip">点一下重新探测群聊与私聊</span>
       </div>
-      <div id="targets"></div>
-      <input type="hidden" id="f-targets">
+      <input type="hidden" id="f-times" value="">
+      <input type="hidden" id="f-interval" value="">
+      <input type="hidden" id="f-notify">
+      <input type="hidden" id="f-watch">
+      <div class="hint">每条规则可单独选择推送的群聊或私聊；「编辑」可改名称、类型、时间与目标，改完点下方「保存通知设置」生效。</div>
       <div class="hint">通知只发到选中的目标；未选中则不主动发送通知。</div>
-      <div class="hint">留空则该机器人的群列表会自动列出；选定后保存即可，通知只发到选中的目标。</div>
     </div>
     <div class="row" style="margin-top:12px">
-      <div class="fix" style="flex:0 0 auto"><label class="chk"><input type="checkbox" id="f-notify"> 启用定时推送</label></div>
-      <div class="fix" style="flex:0 0 auto"><label class="chk"><input type="checkbox" id="f-watch"> 启用充值监控</label></div>
       <div class="fix" style="flex:0 0 auto"><button class="pri" id="btn-save-notify">保存通知设置</button></div>
     </div>
     </div>
@@ -325,7 +344,8 @@
   var S = { etaReady:false, data:null, notes:{}, tab:'summary', person:'',
             maskList:[], buyerSel:[],
             logLv:'all', logInfo:false, runlog:null,
-            trend:'24h', trendData:null, updAt:'' };
+            trend:'24h', trendData:null, updAt:'',
+            rules:[], ruleEdit:'' };
   var targetCache=[], targetFriends=[], roomTree=[], defaultStart='';
   /* 显隐图标：睁眼=内容可见（备注名），闭眼=隐藏（显示原始账号） */
   var ICON_EYE='<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-6.4 10-6.4S22 12 22 12s-3.6 6.4-10 6.4S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
@@ -338,6 +358,28 @@
   function toast(msg){
     var t=$('toast'); t.textContent=msg; t.classList.add('on');
     clearTimeout(t._h); t._h=setTimeout(function(){ t.classList.remove('on'); },2600);
+  }
+  /* 视图缓存：进入页面先用上次结果渲染，避免等接口 */
+  var CKEY='wxsc_elec_cache_v1', NKEY='wxsc1:';
+  function cacheLoad(){
+    try{ var v=localStorage.getItem(CKEY); if(v) return JSON.parse(v); }catch(e){}
+    /* 面板 iframe 里 localStorage 被禁用时的退路：window.name 在同一次会话内可读 */
+    try{ var n=String(window.name||''); if(n.indexOf(NKEY)===0) return JSON.parse(n.slice(NKEY.length)); }catch(e){}
+    return null;
+  }
+  function cacheSave(patch){
+    try{
+      var c=cacheLoad()||{}; var k; for(k in patch){ if(patch.hasOwnProperty(k)) c[k]=patch[k]; }
+      c.ts=Date.now();
+      var str=JSON.stringify(c);
+      try{ localStorage.setItem(CKEY, str); }catch(e){}
+      try{ window.name=NKEY+str; }catch(e){}
+    }catch(e){}
+  }
+  function fmtCacheTs(ts){
+    if(!ts) return '';
+    var d=new Date(ts), p=function(n){ return (n<10?'0':'')+n; };
+    return p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes());
   }
   function apiGet(ep, params){
     var sdk=getSDK();
@@ -470,25 +512,227 @@
   }
 
   /* ---------------- 概览 ---------------- */
+  /* v3.1.6: 通知规则列表（每日推送 / 充值监控） */
+  function _ruleBool(v){ return !(v===false||v==='false'||v===0||v==='0'); }
+
+  function _ruleNum(v, def, min){
+    var n = Number(v);
+    if(!isFinite(n)) return def;
+    n = Math.round(n);
+    if(min != null && n < min) n = min;
+    return n;
+  }
+
+  function _ruleNorm(r, idx){
+    r = r || {};
+    var kind = r.kind === 'watch' ? 'watch' : 'daily';
+    var times = [];
+    if(kind === 'daily'){
+      var raw = r.times;
+      if(typeof raw === 'string') raw = raw.split(',');
+      (raw||[]).forEach(function(t){
+        t = String(t==null?'':t).trim();
+        var m = /^(\d{1,2}):(\d{2})$/.exec(t);
+        if(m && Number(m[1]) < 24 && Number(m[2]) < 60){
+          var hh = (m[1].length < 2 ? '0' : '') + m[1];
+          var v = hh + ':' + m[2];
+          if(times.indexOf(v) < 0) times.push(v);
+        }
+      });
+    }
+    var tgs = [];
+    var traw = r.targets;
+    if(typeof traw === 'string') traw = traw.split(',');
+    (Array.isArray(traw) ? traw : []).forEach(function(x){
+      var s = String(x==null?'':x).trim();
+      if(s && tgs.indexOf(s) < 0) tgs.push(s);
+    });
+    return { id:String(r.id || (kind + '-' + idx)),
+             name:String(r.name || (kind === 'watch' ? '充值变动监控' : '每日日报')),
+             kind:kind,
+             enable:_ruleBool(r.enable),
+             times:times,
+             interval:_ruleNum(r.interval, 600, 60),
+             targets:tgs };
+  }
+
+  function _ruleMinText(sec){
+    var m = Math.round((Number(sec)||0) / 60 * 10) / 10;
+    return m + ' 分钟';
+  }
+
+  function parseNotifyRules(s){
+    s = s || {};
+    var raw = s.notify_rules, list = null;
+    if(typeof raw === 'string' && raw.trim()){
+      try{ list = JSON.parse(raw); }catch(e){ list = null; }
+    } else if(raw && typeof raw === 'object'){ list = raw; }
+    if(!Array.isArray(list) || !list.length){
+      list = [
+        {id:'daily', name:'每日日报', kind:'daily', enable:_ruleBool(s.notify_enable),
+         times:(s.notify_times ? String(s.notify_times).split(',') : ['08:00','20:00'])},
+        {id:'watch', name:'充值变动监控', kind:'watch', enable:_ruleBool(s.recharge_watch),
+         interval:Number(s.recharge_interval || 600)}
+      ];
+    }
+    return list.map(_ruleNorm);
+  }
+
+  function ruleEditHtml(r, i){
+    var h = '<div class="rule-edit-row">';
+    h += '<div><label class="f">名称</label><input type="text" class="re-name" data-i="' + i + '" value="' + esc(r.name) + '"></div>';
+    h += '<div><label class="f">类型</label><select class="re-kind" data-i="' + i + '">' +
+         '<option value="daily"' + (r.kind === 'daily' ? ' selected' : '') + '>每日日报</option>' +
+         '<option value="watch"' + (r.kind === 'watch' ? ' selected' : '') + '>充值监控</option>' +
+         '</select></div>';
+    if(r.kind === 'watch'){
+      var mins = Math.max(1, Math.round((Number(r.interval) || 600) / 60));
+      h += '<div><label class="f">间隔（分钟）</label><input type="number" class="re-interval" data-i="' + i + '" min="1" step="1" value="' + mins + '"></div>';
+    } else {
+      h += '<div><label class="f">推送时间（逗号分隔，HH:MM）</label><input type="text" class="re-times" data-i="' + i + '" value="' + esc(r.times.join(',')) + '"></div>';
+    }
+    h += '<div class="fix" style="flex:0 0 auto"><button class="rule-save" data-i="' + i + '">保存</button> <button class="rule-cancel" data-i="' + i + '">取消</button></div>';
+    h += '<div class="tg-pick" data-i="' + i + '" style="flex:1 1 100%;width:100%"><div class="f" style="margin-bottom:4px">推送目标（可多选；不勾=使用默认目标）</div>' + tgGroupsHtml(r.targets || [], 're-tg') + '</div>';
+    h += '</div>';
+    return h;
+  }
+
+  function renderRules(){
+    var box = $('rules-box'); if(!box) return;
+    var list = S.rules || [];
+    if(!list.length){
+      box.innerHTML = '<div class="hint">还没有推送规则，点下面「新增」添加。</div>';
+    } else {
+      var h = '';
+      list.forEach(function(r, i){
+        var on = r.enable;
+        h += '<div class="rule" data-id="' + esc(r.id) + '">';
+        h += '<div class="rule-hd">';
+        h += '<label class="chk"><input type="checkbox" class="rule-en" data-i="' + i + '"' + (on ? ' checked' : '') + '> <span class="nm">' + esc(r.name) + '</span></label>';
+        var tgn = (r.targets || []).length;
+        h += '<span class="meta">' + (r.kind === 'watch' ? ('每 ' + _ruleMinText(r.interval)) : (r.times.length + ' 个时间点')) + (tgn ? (' · 推送到 ' + tgn + ' 个会话') : ' · 默认目标') + (on ? '' : ' · 已停用') + '</span>';
+        h += '<span class="act"><button class="rule-edit" data-i="' + i + '">编辑</button><button class="rule-del" data-i="' + i + '">删除</button></span>';
+        h += '</div>';
+        if(S.ruleEdit === r.id) h += ruleEditHtml(r, i);
+        h += '<div class="rule-bd">';
+        if(r.kind === 'watch'){
+          h += '<div class="slot"><div class="t"><span class="dot ' + (on ? 'ok' : 'off') + '"></span>每 ' + _ruleMinText(r.interval) + '</div><div class="d">每 ' + _ruleMinText(r.interval) + '检查一次充值</div></div>';
+        } else {
+          r.times.forEach(function(t){
+            h += '<div class="slot"><div class="t"><span class="dot ' + (on ? 'ok' : 'off') + '"></span>' + esc(t) + '</div><div class="d">每日定时推送日报</div></div>';
+          });
+          if(!r.times.length){
+            h += '<div class="slot"><div class="t"><span class="dot off"></span>—</div><div class="d">未设置时间点（不会推送）</div></div>';
+          }
+        }
+        h += '</div></div>';
+      });
+      box.innerHTML = h;
+    }
+    syncRuleHidden();
+  }
+
+  function syncRuleHidden(){
+    var list = S.rules || [], d = null, w = null;
+    list.forEach(function(r){ if(r.kind === 'daily' && !d) d = r; if(r.kind === 'watch' && !w) w = r; });
+    if($('f-times')) $('f-times').value = d ? d.times.join(',') : '';
+    if($('f-interval')) $('f-interval').value = w ? String(w.interval) : '';
+    if($('f-notify')) $('f-notify').checked = d ? !!d.enable : true;
+    if($('f-watch')) $('f-watch').checked = w ? !!w.enable : true;
+  }
+
+  function bindRuleEvents(){
+    var box = $('rules-box'); if(!box) return;
+    box.addEventListener('click', function(ev){
+      var t = ev.target; if(!t || !t.closest) return;
+      var i;
+      var ed = t.closest('.rule-edit');
+      if(ed){ i = Number(ed.getAttribute('data-i')); var r = (S.rules||[])[i]; if(r){ S.ruleEdit = r.id; renderRules(); } return; }
+      var dl = t.closest('.rule-del');
+      if(dl){ i = Number(dl.getAttribute('data-i')); (S.rules||[]).splice(i, 1); S.ruleEdit = ''; renderRules(); return; }
+      var sv = t.closest('.rule-save');
+      if(sv){
+        i = Number(sv.getAttribute('data-i')); var r2 = (S.rules||[])[i]; if(!r2) return;
+        var nm = box.querySelector('.re-name[data-i="' + i + '"]');
+        if(nm){ var v = String(nm.value || '').trim(); if(!v){ toast('规则名称不能为空'); return; } r2.name = v; }
+        if(r2.kind === 'watch'){
+          var iv = box.querySelector('.re-interval[data-i="' + i + '"]');
+          var n = iv ? Math.round(Number(iv.value || 0)) : 0;
+          if(!(n >= 1)){ toast('间隔至少 1 分钟'); return; }
+          r2.interval = n * 60;
+        } else {
+          var tm = box.querySelector('.re-times[data-i="' + i + '"]');
+          var arr = String((tm && tm.value) || '').split(',').map(function(x){ return x.trim(); }).filter(function(x){ return !!x; });
+          var bad = arr.some(function(x){ var m = /^(\d{1,2}):(\d{2})$/.exec(x); return !m || Number(m[1]) > 23 || Number(m[2]) > 59; });
+          if(!arr.length || bad){ toast('时间格式要写成 HH:MM，多个用逗号分隔'); return; }
+          var t2 = arr.map(function(x){ var m = /^(\d{1,2}):(\d{2})$/.exec(x); return (m[1].length < 2 ? '0' : '') + m[1] + ':' + m[2]; });
+          r2.times = t2.filter(function(x, k){ return t2.indexOf(x) === k; });
+        }
+        var tbox = box.querySelector('.tg-pick[data-i="' + i + '"]');
+        if(tbox && tbox.querySelector('input[type=checkbox]')){
+          var tgs = [];
+          Array.prototype.forEach.call(tbox.querySelectorAll('input[type=checkbox]'), function(c){
+            if(c.checked) tgs.push(c.getAttribute('data-umo'));
+          });
+          r2.targets = tgs;
+        }
+        S.ruleEdit = '';
+        renderRules();
+        return;
+      }
+      var cn = t.closest('.rule-cancel');
+      if(cn){ S.ruleEdit = ''; renderRules(); return; }
+    });
+    box.addEventListener('change', function(ev){
+      var t = ev.target; if(!t || !t.classList) return;
+      if(t.classList.contains('rule-en')){
+        var i = Number(t.getAttribute('data-i')); var r = (S.rules||[])[i];
+        if(r){ r.enable = !!t.checked; renderRules(); }
+        return;
+      }
+      if(t.classList.contains('re-kind')){
+        var idx = Number(t.getAttribute('data-i')); var r2 = (S.rules||[])[idx];
+        if(!r2) return;
+        var want = t.value === 'watch' ? 'watch' : 'daily';
+        if(want === r2.kind) return;
+        var nmEl = box.querySelector('.re-name[data-i="' + idx + '"]');
+        if(nmEl){ var nv = String(nmEl.value || '').trim(); if(nv) r2.name = nv; }
+        r2.kind = want;
+        if(want === 'watch' && !(r2.interval >= 60)) r2.interval = 600;
+        if(want === 'daily' && !(r2.times && r2.times.length)) r2.times = ['08:00'];
+        renderRules();
+      }
+    });
+  }
+
+  function addRule(kind){
+    var id = 'r' + Date.now().toString(36) + Math.floor(Math.random() * 1000).toString(36);
+    S.rules = S.rules || [];
+    S.rules.push(kind === 'watch'
+      ? {id:id, name:'充值变动监控', kind:'watch', enable:true, times:[], interval:600, targets:[]}
+      : {id:id, name:'每日日报', kind:'daily', enable:true, times:['08:00'], interval:600, targets:[]});
+    S.ruleEdit = id;
+    renderRules();
+  }
+
   function loadOverview(){
     return apiGet('overview').then(unwrap).then(function(d){
       window.__ovOk=1;
       S.updAt = d.updatedAt || '';
       var s=d.settings||{};
       defaultStart = s.default_start || '';
-      $('f-times').value = s.notify_times || '08:00,20:00';
       $('f-threshold').value = s.low_threshold==null?30:s.low_threshold;
-      $('f-interval').value = s.recharge_interval==null?120:s.recharge_interval;
-      $('f-notify').checked = !(s.notify_enable===false||s.notify_enable==='false'||s.notify_enable===0||s.notify_enable==='0');
-      $('f-watch').checked = !(s.recharge_watch===false||s.recharge_watch==='false'||s.recharge_watch===0||s.recharge_watch==='0');
-      $('f-targets').value = (d.targets||[]).join(',');
+      S.rules = parseNotifyRules(s);
+      S.ruleEdit = '';
+      renderRules();
+      S.defaultTargets = d.targets || [];
       S.notes = d.notes||{};
       window.__defaultRange = d.defaultRange || null;
       $('verline').textContent = '插件版本 ' + (d.version||'-') + (d.roomError? ' · ' + d.roomError : '');
       $('roomtag').textContent = (d.room && d.room.desc) ? d.room.desc : (d.roomError?'未配置':'—');
       renderBalance(d.balance, d.balanceError, s);
-      renderTargets(d.targets||[]);
       syncRoomSelects(s);
+      cacheSave({ov:d});
     }).catch(function(e){ $('verline').textContent = '加载失败：'+e.message; toast(e.message); });
   }
 
@@ -614,30 +858,37 @@
       }
     }
   }
-  function loadRooms(force){
+  /* 把 /rooms 的返回填充到两个下拉框（缓存回放与新拉取共用） */
+  function applyRooms(d, noToast){
+    var tip=$('room-hint');
+    roomTree = (d&&d.loudongs)||[];
+    var lsel=$('f-loudong'); lsel.innerHTML='';
+    if(!roomTree.length){
+      lsel.innerHTML='<option value="">（未取到楼栋）</option>';
+      $('f-room').innerHTML='<option value="">（未取到房间）</option>';
+      if(tip) tip.textContent='平台没有返回楼栋列表，请稍后重试。';
+      return false;
+    }
+    roomTree.forEach(function(g){
+      var o=document.createElement('option');
+      o.value=String(g.no==null?'':g.no);
+      o.textContent=g.loudong+'（'+g.rooms.length+' 间）';
+      lsel.appendChild(o);
+    });
+    var cur=(d.current||{});
+    var cno=_num(cur.loudong_no);
+    if(cno){ lsel.value=cno; }
+    fillRooms(lsel.value, cur.room_no||'');
+    if(tip) tip.textContent='共 '+d.count+' 个房间可选；只能从列表里选。';
+    return true;
+  }
+  function loadRooms(force, quiet){
     var btn=$('btn-load-rooms'); if(btn) btn.disabled=true;
     var tip=$('room-hint'); if(tip) tip.textContent='正在从平台拉取楼栋与房间…';
     return apiGet('rooms', force?{force:1}:{}).then(unwrap).then(function(d){
-      roomTree = d.loudongs||[];
-      var lsel=$('f-loudong'); lsel.innerHTML='';
-      if(!roomTree.length){
-        lsel.innerHTML='<option value="">（未取到楼栋）</option>';
-        $('f-room').innerHTML='<option value="">（未取到房间）</option>';
-        if(tip) tip.textContent='平台没有返回楼栋列表，请稍后重试。';
-        return;
-      }
-      roomTree.forEach(function(g){
-        var o=document.createElement('option');
-        o.value=String(g.no==null?'':g.no);
-        o.textContent=g.loudong+'（'+g.rooms.length+' 间）';
-        lsel.appendChild(o);
-      });
-      var cur=(d.current||{});
-      var cno=_num(cur.loudong_no);
-      if(cno){ lsel.value=cno; }
-      fillRooms(lsel.value, cur.room_no||'');
-      if(tip) tip.textContent='共 '+d.count+' 个房间可选；只能从列表里选。';
-      toast('已加载 '+roomTree.length+' 个楼栋 / '+d.count+' 个房间');
+      if(applyRooms(d)) cacheSave({rooms:d});
+      if(!roomTree.length) return;
+      if(!quiet) toast('已加载 '+roomTree.length+' 个楼栋 / '+d.count+' 个房间');
     }).catch(function(e){
       if(tip) tip.textContent='拉取失败：'+e.message;
       toast(e.message);
@@ -655,31 +906,65 @@
   };
 
   /* ---------------- 推送目标 ---------------- */
-  function renderTargets(configured){
-    var host=$('targets'); if(!host) return;
-    var cfg=configured||[];
-    var html='';
-    function block(title,list){
-      if(!list||!list.length) return;
-      html+='<div class="tg-row"><div class="tg-lb">'+esc(title)+'（'+list.length+'）</div>'+
-            '<div class="tg-items">';
-      list.forEach(function(g){
-        var on = cfg.indexOf(g.umo)>=0;
-        html+='<label class="chk"><input type="checkbox" data-umo="'+esc(g.umo)+'"'+
-              (on?' checked':'')+'> '+esc(g.name||g.umo)+'</label>';
-      });
-      html+='</div></div>';
+  function tgGroupsHtml(cfg, cls){
+    cfg = cfg || [];
+    if(!targetCache.length && !targetFriends.length){
+      return '<div class="hint">未检测到可用会话，点「检测可用会话」重新探测。</div>';
     }
-    block('群聊', targetCache);
-    block('私聊', targetFriends);
-    if(!html) html='<div class="hint">未检测到可用会话，点「检测可用会话」重新探测。</div>';
-    host.innerHTML=html;
+    var buckets={}, order=[];
+    function push(item){
+      if(!item) return;
+      var key=item.platform_name||item.platform||'其它渠道';
+      if(!buckets[key]){ buckets[key]=[]; order.push(key); }
+      buckets[key].push(item);
+    }
+    targetCache.forEach(push);
+    targetFriends.forEach(push);
+    var html='';
+    order.forEach(function(key){
+      var list=buckets[key];
+      var gs=list.filter(function(x){ return x.type==='group'; });
+      var fs=list.filter(function(x){ return x.type!=='group'; });
+      html+='<div class="tg-group"><div class="tg-title">'+esc(key)+
+            '<span class="tg-cnt">共 '+list.length+' 个会话</span></div>';
+      function row(label,arr){
+        if(!arr.length) return;
+        html+='<div class="tg-row"><div class="tg-lb">'+esc(label)+'（'+arr.length+'）</div>'+
+              '<div class="tg-items">';
+        arr.forEach(function(g){
+          var on = cfg.indexOf(g.umo)>=0;
+          html+='<label class="chk"><input type="checkbox" class="'+cls+'" data-umo="'+esc(g.umo)+'"'+
+                (on?' checked':'')+'> '+esc(g.name||g.umo)+'</label>';
+        });
+        html+='</div></div>';
+      }
+      row('群聊', gs);
+      row('私聊', fs);
+      html+='</div>';
+    });
+    return html;
+  }
+  function refreshRuleTargetBoxes(){
+    var list = S.rules || [];
+    Array.prototype.forEach.call(document.querySelectorAll('.tg-pick'), function(box){
+      var i = Number(box.getAttribute('data-i'));
+      var r = list[i]; if(!r) return;
+      var has = box.querySelector('input[type=checkbox]');
+      var checked = has ? [] : (r.targets || []);
+      if(has){
+        Array.prototype.forEach.call(box.querySelectorAll('input[type=checkbox]:checked'), function(c){
+          checked.push(c.getAttribute('data-umo'));
+        });
+      }
+      box.innerHTML = '<div class="f" style="margin-bottom:4px">推送目标（可多选；不勾=使用默认目标）</div>' + tgGroupsHtml(checked, 're-tg');
+    });
   }
   function loadTargets(){
     return apiGet('targets').then(unwrap).then(function(d){
       targetCache=d.groups||[];
       targetFriends=d.friends||[];
-      renderTargets(d.configured||[]);
+      if(d.configured) S.defaultTargets = d.configured;
+      refreshRuleTargetBoxes();
     }).catch(function(){});
   }
   function detectTargets(){
@@ -690,10 +975,11 @@
       toast('检测到 '+n+' 个可推送会话');
     }).catch(function(e){ if(tip) tip.textContent='检测失败'; toast(e.message); });
   }
-  function selectedTargets(){
+  /* 各条规则已选目标的并集（给「保存通知设置」写全局兜底目标用） */
+  function ruleTargetUnion(){
     var out=[];
-    Array.prototype.forEach.call(document.querySelectorAll('#targets input[type=checkbox]'),function(c){
-      if(c.checked) out.push(c.getAttribute('data-umo'));
+    (S.rules||[]).forEach(function(r){
+      (r.targets||[]).forEach(function(t){ if(out.indexOf(t)<0) out.push(t); });
     });
     return out;
   }
@@ -710,6 +996,7 @@
     return apiGet('data',{start:start,end:end}).then(unwrap).then(function(d){
       S.data=d; S.notes=d.notes||S.notes;
       $('q-label').textContent = d.label+' · '+d.count+' 笔 · '+money(d.total)+' 元';
+      cacheSave({q:d});
       renderAll();
     }).catch(function(e){ $('q-label').textContent='查询失败'; toast(e.message); });
   }
@@ -950,27 +1237,33 @@
     });
   }
   function doPushReport(){
+    var tg = mTargets();
+    if(!tg.length){ toast('请先勾选至少一个推送目标'); return; }
     var b=$('m-ok'); if(b) b.disabled=true;
-    apiPost('notify',{kind:'report',opts:reportOpts(),targets:selectedTargets()})
+    apiPost('notify',{kind:'report',opts:reportOpts(),targets:tg})
       .then(unwrap).then(function(d){
       closeModal(); markDirty(true);
       toast('已推送日报到 '+((d.targets||[]).length)+' 个会话');
     }).catch(function(e){ toast(e.message); var x=$('m-ok'); if(x) x.disabled=false; });
   }
   function openReport(){
+    _mtTried=false;
     var h='<div class="row"><div style="flex:1 1 320px"><label class="f">标题（留空=自动生成）</label>'+
           '<input id="opt-title" placeholder="留空则按时间自动生成"></div></div>';
     h+='<label class="f" style="margin-top:10px">显示内容</label><div class="grid g4">';
     REPORT_FLAGS.forEach(function(f){
       h+='<label class="chk"><input type="checkbox" id="opt-'+f[0]+'" checked> '+f[1]+'</label>';
     });
-    h+='</div><div class="hint">推送目标取「通知设置」里勾选的会话；未勾选时用已保存的目标。</div>';
+    h+='</div><div class="hint">推送目标默认取各条推送规则里选中的会话；未勾选时用已保存的目标。</div>';
+    h+='<label class="f" style="margin-top:10px">推送目标（勾哪些就发到哪些）</label>';
+    h+='<div class="tg-items" id="m-targets"><div class="hint">正在载入…</div></div>';
     h+='<div id="m-prev-wrap"><div class="hint">正在生成预览…</div></div>';
     modal('推送日报 · 预览', h,
       '<button id="m-cancel">取消</button><button class="pri" id="m-ok">确认推送</button>');
     REPORT_FLAGS.forEach(function(f){ $('opt-'+f[0]).onchange=refreshReport; });
     $('opt-title').onchange=refreshReport;
     $('m-ok').onclick=doPushReport;
+    renderModalTargets();
     refreshReport();
   }
 
@@ -1134,11 +1427,16 @@
     }
   }
 
-  /* 弹窗里的「推送目标」：默认跟随主面板已勾选的，主面板没勾就全选 */
+  /* 弹窗里的「推送目标」：默认勾选各条规则已选目标的并集；都没有就全选 */
   var _mtTried=false;
+  function defaultModalTargets(){
+    var out = ruleTargetUnion();
+    if(!out.length) out = S.defaultTargets || [];
+    return out;
+  }
   function renderModalTargets(){
     var box=$('m-targets'); if(!box) return;
-    var cfg=selectedTargets(), h='';
+    var cfg=defaultModalTargets(), h='';
     function block(title,list){
       if(!list||!list.length) return;
       var items='';
@@ -1553,14 +1851,24 @@
     dtBind('q-start', function(){ return query(); });
     dtBind('q-end', function(){ return query(); });
     $('btn-save-notify').onclick=function(){
-      saveSettings({notify_times:$('f-times').value.trim()||'08:00,20:00',
+      var rules=(S.rules||[]).map(function(r){
+        return {id:r.id, name:r.name, kind:r.kind, enable:!!r.enable,
+                times:r.kind==='daily'?r.times:[], interval:r.kind==='watch'?r.interval:600,
+                targets:r.targets||[]};
+      });
+      var d=null,w=null;
+      rules.forEach(function(r){ if(r.kind==='daily'&&!d)d=r; if(r.kind==='watch'&&!w)w=r; });
+      saveSettings({notify_rules:JSON.stringify(rules),
+        notify_times:d?d.times.join(','):'08:00,20:00',
         low_threshold:Number($('f-threshold').value||30),
-        recharge_interval:Number($('f-interval').value||300),
-        notify_enable:$('f-notify').checked,
-        recharge_watch:$('f-watch').checked,
-        notify_targets:selectedTargets().join(',')})
+        recharge_interval:w?Number(w.interval||600):600,
+        notify_enable:d?!!d.enable:true,
+        recharge_watch:w?!!w.enable:true,
+        notify_targets:ruleTargetUnion().join(',')})
         .then(loadOverview).catch(function(e){ toast(e.message); });
     };
+    bindRuleEvents();
+    $('btn-add-rule').onclick=function(){ addRule('daily'); };
     $('btn-detect').onclick=detectTargets;
     $('btn-query').onclick=function(){ return query(); };
     $('btn-week').onclick=function(){ return setRange(weekStart(), new Date()); };
@@ -1587,8 +1895,37 @@
     loadTrend();
   }
 
+  /* 用一份快照把界面先画出来（localStorage 与后端快照共用） */
+  function applyCache(c, ts){
+    if(!c) return;
+    if(c.q){
+      S.data=c.q; S.notes=c.q.notes||{};
+      try{ renderAll(); }catch(e){}
+      $('q-label').textContent = (c.q.label||'')+' · '+(c.q.count||0)+' 笔 · '+money(c.q.total)+' 元 · 缓存 '+fmtCacheTs(ts)+'，正在更新…';
+    }
+    if(c.rooms && c.rooms.loudongs && c.rooms.loudongs.length){
+      try{ applyRooms(c.rooms, true); }catch(e){}
+    }
+    if(c.ov){
+      try{
+        var _s2=c.ov.settings||{};
+        $('verline').textContent = '插件版本 '+(c.ov.version||'-')+' · 缓存 '+fmtCacheTs(ts)+'，正在更新…';
+        $('roomtag').textContent = (c.ov.room && c.ov.room.desc) ? c.ov.room.desc : ((c.ov.roomError) ? '未配置' : '—');
+        renderBalance(c.ov.balance, c.ov.balanceError, _s2);
+        S.rules = parseNotifyRules(_s2); renderRules();
+      }catch(e){}
+    }else{
+      $('verline').textContent = '插件版本 - · 缓存 '+fmtCacheTs(ts)+'，正在更新…';
+    }
+  }
+
   var _tries=0, _started=false;
   function init(){
+    /* 第一步就画缓存：不依赖 AstrBot SDK 注入，DOM 就绪即可 */
+    if(!window.__cachePainted){
+      window.__cachePainted = 1;
+      try{ var c0=cacheLoad(); if(c0){ applyCache(c0, c0.ts); window.__cacheHit=1; } }catch(e){}
+    }
     if(!getSDK()){
       _tries++;
       if(_tries>40){
@@ -1600,12 +1937,22 @@
     if(_started) return;
     _started=true;
     bindStatic();
-    var _v=$('verline'); if(_v) _v.textContent='正在读取插件数据…';
-    loadOverview()
-      .then(function(){ return loadTargets(); })
-      .then(function(){ applyDefaultStart(); })
-      .then(function(){ return query(); })
-      .catch(function(){});
+    var _c=cacheLoad();
+    /* 后端快照比 localStorage 更新（跨浏览器/跨设备），始终补一次 */
+    apiGet('snapshot').then(unwrap).then(function(snap){
+      if(snap && snap.ts) applyCache(snap, (snap.ts||0)*1000);
+    }).catch(function(){});
+    if(!(_c && _c.rooms && _c.rooms.loudongs && _c.rooms.loudongs.length)){
+      setTimeout(function(){ try{ loadRooms(false, true); }catch(e){} }, 1200);
+    }
+    var _v=$('verline');
+    if(_v && !window.__cacheHit) _v.textContent='正在从 AstrBot 取数（本次没有缓存，之后打开会先显示上次结果）…';
+    /* 三条请求并行：概览（版本/余额）、推送目标（通知卡）、数据（列表）。
+       以前是 概览 → 目标 → 数据 串行，任何一个慢都会把“出数据”拖后。 */
+    applyDefaultStart();
+    query();
+    loadOverview().catch(function(){});
+    loadTargets();
     setTimeout(function(){
       if(window.__ovOk) return;
       var el=$('verline');
