@@ -8,19 +8,13 @@
   - 定时日报 + 充值提醒，可自选推送目标，多笔可合并成一条
   - 内置 Web 控制台：选楼栋/房间、按时间范围查询、备注管理、导出、手动推送
 
-日志：全部输出走 astrbot.api.logger；本文件 import logging 仅用于实现只读的内存环形缓冲。
+日志：全部输出走 astrbot.api.logger；控制台「运行日志」用自建的内存环形缓冲，不依赖 logging 模块。
 """
 import asyncio
 import io
 import json
 import os
 import sys
-
-# `logging` 只用于下面 _RingHandler 继承 logging.Handler、使用 logging.Formatter，
-# 把本插件 logger 已经产生的日志抄一份进内存，供控制台「运行日志」查看。
-# 不调用 logging.basicConfig()，不修改 root logger，不设置任何全局日志级别，
-# 也不注册文件或网络 handler —— 所有日志输出仍然走 astrbot.api.logger。
-import logging
 
 import threading
 import time
@@ -41,64 +35,7 @@ from astrbot.core.utils.astrbot_path import (
 PLUGIN_NAME = "astrbot_plugin_wxsc_elec_bill"
 
 
-class _RingHandler(logging.Handler):
-    """把本插件自己的日志收进内存环形缓冲，并追加写一份到插件自己的数据目录。
-
-    只收名字带插件名、或正文带 [电费] 前缀的记录，避免混入其它插件。
-
-    旁路性质：不改日志级别、不发网络请求、不触碰 AstrBot 的全局日志配置，也不
-    改动其它任何文件；唯一的写操作是往 data/plugin_data/<插件名>/runlog.jsonl
-    追加一行 JSON，为的是重载或重启后仍能回看之前发生过什么。重载插件时会主动
-    摘掉旧 handler，避免越挂越多。
-    """
-
-    def __init__(self, buf, path=None):
-        logging.Handler.__init__(self)
-        self.buf = buf
-        self.path = path
-        self.setFormatter(logging.Formatter("%(message)s"))
-
-    def emit(self, record):
-        try:
-            name = str(getattr(record, "name", "") or "")
-            msg = self.format(record)
-            if PLUGIN_NAME not in name and "[电费]" not in msg:
-                return
-            row = {
-                "t": time.strftime("%Y-%m-%d %H:%M:%S",
-                                   time.localtime(record.created)),
-                "lv": str(record.levelname or "INFO").upper(),
-                "line": int(getattr(record, "lineno", 0) or 0),
-                "msg": msg,
-            }
-            self.buf.append(row)
-            self._sink(row)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _sink(self, row):
-        """追加一行到 runlog.jsonl；超过 2MB 先滚动成 .1，只留最近两代。"""
-        p = self.path
-        if not p:
-            return
-        try:
-            if os.path.isfile(p) and os.path.getsize(p) > 2 * 1024 * 1024:
-                bak = p + ".1"
-                try:
-                    if os.path.exists(bak):
-                        os.remove(bak)
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    os.replace(p, bak)
-                except Exception:  # noqa: BLE001
-                    pass
-            with io.open(p, "a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        except Exception:  # noqa: BLE001
-            pass
-
-PLUGIN_VERSION = "3.1.7"
+PLUGIN_VERSION = "3.1.8"
 DISPLAY_NAME = "无锡科技职业技术学院电费查询"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -237,7 +174,6 @@ class ElecBillPlugin(Star):
         self._samples = []
         self._sample_load()
         self._notice_load()
-        self._attach_log_ring()
         try:
             self._cfg_path = os.path.join(get_astrbot_config_path(),
                                           PLUGIN_NAME + "_config.json")
@@ -268,7 +204,7 @@ class ElecBillPlugin(Star):
                 self.context.register_web_api("/" + PLUGIN_NAME + route, fn, methods,
                                               "wxsc elec bill")
             except Exception as e:  # noqa: BLE001
-                logger.error("[电费] 注册接口 %s 失败: %s", route, e)
+                self._lg("error", "[电费] 注册接口 %s 失败: %s", route, e)
 
     # ------------------------------------------------------------ 配置
     def _cfg_refresh(self):
@@ -316,7 +252,7 @@ class ElecBillPlugin(Star):
         try:
             self.config.save_config()
         except Exception as e:  # noqa: BLE001
-            logger.error("[电费] 保存配置失败: %s", e)
+            self._lg("error", "[电费] 保存配置失败: %s", e)
         if any(k in changed for k in ROOM_KEYS):
             self._room_cache = None
         return changed
@@ -410,7 +346,7 @@ class ElecBillPlugin(Star):
                            "loudong_id": room.get("loudongId", ""),
                            "room_id": room.get("roomId", "")}, f, ensure_ascii=False)
         except Exception as e:  # noqa: BLE001
-            logger.warning("[电费] 房间ID缓存写入失败（不影响使用）: %s", e)
+            self._lg("warning", "[电费] 房间ID缓存写入失败（不影响使用）: %s", e)
 
     @staticmethod
     def _fetch_recharge(room, tries=1):
@@ -425,7 +361,7 @@ class ElecBillPlugin(Star):
                 return ec.fetch_recharge(room)
             except Exception as e:  # noqa: BLE001
                 last = e
-                logger.info("[电费] 拉取充值记录失败（第 %d/%d 次）：%s", i + 1, tries, e)
+                self._lg("info", "[电费] 拉取充值记录失败（第 %d/%d 次）：%s", i + 1, tries, e)
                 if i + 1 < tries:
                     time.sleep(1.5)
         raise last
@@ -850,20 +786,59 @@ class ElecBillPlugin(Star):
         except Exception:  # noqa: BLE001
             pass
 
-    def _attach_log_ring(self):
-        """挂上日志环形缓冲；重载插件时先摘掉旧 handler，避免越挂越多。"""
+    def _log_sink(self, row):
+        """追加一行到 runlog.jsonl；超过 2MB 先滚动成 .1，只留最近两代。"""
+        p = self._log_file
+        if not p:
+            return
         try:
-            for h in list(getattr(logger, "handlers", []) or []):
-                if getattr(h, "_wxsc_ring", False):
-                    try:
-                        logger.removeHandler(h)
-                    except Exception:  # noqa: BLE001
-                        pass
-            hd = _RingHandler(self._log_buf, self._log_file)
-            hd._wxsc_ring = True
-            logger.addHandler(hd)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("[电费] 安装日志缓冲失败: %s", e)
+            if os.path.isfile(p) and os.path.getsize(p) > 2 * 1024 * 1024:
+                bak = p + ".1"
+                try:
+                    if os.path.exists(bak):
+                        os.remove(bak)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    os.replace(p, bak)
+                except Exception:  # noqa: BLE001
+                    pass
+            with io.open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _lg(self, lv, msg, *args):
+        """记一条运行日志：先写控制台环形缓冲并落盘，再经 astrbot.api.logger 输出。
+
+        不依赖 logging 模块，也不向任何 logger 注册 handler。
+        """
+        try:
+            text = (msg % args) if args else str(msg)
+            line = 0
+            try:
+                line = sys._getframe(1).f_lineno
+            except Exception:  # noqa: BLE001
+                pass
+            row = {
+                "t": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                "lv": str(lv or "info").upper(),
+                "line": line,
+                "msg": text,
+            }
+            self._log_buf.append(row)
+            self._log_sink(row)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if lv == "error":
+                logger.error(msg, *args)
+            elif lv == "warning":
+                logger.warning(msg, *args)
+            else:
+                logger.info(msg, *args)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _notice_load(self):
         try:
@@ -889,7 +864,7 @@ class ElecBillPlugin(Star):
                 json.dump(list(self._notice_buf)[-200:], f, ensure_ascii=False)
             os.replace(tmp, self._notice_file)
         except Exception as e:  # noqa: BLE001
-            logger.warning("[电费] 保存通知记录失败: %s", e)
+            self._lg("warning", "[电费] 保存通知记录失败: %s", e)
 
     # ------------------------------------------------------------ 趋势采样
     def _sample_load(self):
@@ -910,7 +885,7 @@ class ElecBillPlugin(Star):
             out.sort(key=lambda z: z[0])
             self._samples = out
         except Exception as e:  # noqa: BLE001
-            logger.warning("[电费] 读取趋势采样失败（忽略，继续运行）: %s", e)
+            self._lg("warning", "[电费] 读取趋势采样失败（忽略，继续运行）: %s", e)
             self._samples = []
 
     def _sample_save(self):
@@ -922,7 +897,7 @@ class ElecBillPlugin(Star):
                 json.dump(arr, f, ensure_ascii=False)
             os.replace(tmp, self._sample_file)
         except Exception as e:  # noqa: BLE001
-            logger.warning("[电费] 保存趋势采样失败（忽略，继续运行）: %s", e)
+            self._lg("warning", "[电费] 保存趋势采样失败（忽略，继续运行）: %s", e)
 
     def _sample_poll(self):
         """后台定时采样：只读一次当前读数，落到 samples.json 与 hist.json。
@@ -1106,7 +1081,7 @@ class ElecBillPlugin(Star):
                 rng = ""
             return self._ok(await self._run(self._trend_sync, rng))
         except Exception as e:  # noqa: BLE001
-            logger.error("[电费] trend 失败: %s", e)
+            self._lg("error", "[电费] trend 失败: %s", e)
             return self._err("读取趋势失败：%s" % e)
 
     async def api_runlog(self):
@@ -1131,7 +1106,7 @@ class ElecBillPlugin(Star):
                              "persist": True,
                              "version": PLUGIN_VERSION})
         except Exception as e:  # noqa: BLE001
-            logger.error("[电费] runlog 失败: %s", e)
+            self._lg("error", "[电费] runlog 失败: %s", e)
             return self._err("读取日志失败：%s" % e)
 
     async def _send(self, text, targets=None, kind='通知'):
@@ -1146,7 +1121,7 @@ class ElecBillPlugin(Star):
                 ok += 1
             except Exception as e:  # noqa: BLE001
                 fail.append("%s: %s" % (t, e))
-                logger.warning("[电费] 推送到 %s 失败: %s", t, e)
+                self._lg("warning", "[电费] 推送到 %s 失败: %s", t, e)
         self._notice_add(kind, ok, tg, text, fail)
         if ok == 0:
             raise RuntimeError("全部推送失败：" + "; ".join(fail)[:300])
@@ -1556,7 +1531,7 @@ class ElecBillPlugin(Star):
     async def initialize(self):
         self._task = asyncio.create_task(self._loop())
         self._warm_task = asyncio.create_task(self._warmup())
-        logger.info("[电费] 后台任务已启动，通知时间 %s，目标 %s",
+        self._lg("info", "[电费] 后台任务已启动，通知时间 %s，目标 %s",
                     _times(self._c("notify_times", "08:00,20:00")),
                     self._targets() or "（未配置）")
 
@@ -1583,11 +1558,11 @@ class ElecBillPlugin(Star):
         await asyncio.sleep(3)
         try:
             await self._run(self._room)
-            logger.info("[电费] 房间已就绪：%s", self._where())
+            self._lg("info", "[电费] 房间已就绪：%s", self._where())
         except asyncio.CancelledError:
             return
         except Exception as e:  # noqa: BLE001
-            logger.warning("[电费] 启动预取房间失败（不影响后续查询）: %s", e)
+            self._lg("warning", "[电费] 启动预取房间失败（不影响后续查询）: %s", e)
 
     async def _loop(self):
         await asyncio.sleep(10)
@@ -1597,7 +1572,7 @@ class ElecBillPlugin(Star):
             except asyncio.CancelledError:
                 return
             except Exception as e:  # noqa: BLE001
-                logger.error("[电费] 后台任务异常: %s", e)
+                self._lg("error", "[电费] 后台任务异常: %s", e)
             await asyncio.sleep(20)
 
     @staticmethod
@@ -1709,7 +1684,7 @@ class ElecBillPlugin(Star):
                 await self._send_report(targets=tg)
                 done.append(hm + "|" + r["id"])
             except Exception as e:  # noqa: BLE001
-                logger.error("[电费] %s 定时推送失败: %s", hm, e)
+                self._lg("error", "[电费] %s 定时推送失败: %s", hm, e)
 
         if not isinstance(getattr(self, "_watch_last", None), dict):
             self._watch_last = {}
@@ -1735,7 +1710,7 @@ class ElecBillPlugin(Star):
                 except Exception as e:  # noqa: BLE001
                     self._watch_fails[rid] = fails + 1
                     if self._warn_once("watch:" + rid):
-                        logger.warning(
+                        self._lg("warning", 
                             "[电费] 充值监控[%s]本轮失败（连续 %d 次，约 %d 秒后再试）：%s",
                             rid, fails + 1, gap, e)
 
@@ -1746,7 +1721,7 @@ class ElecBillPlugin(Star):
                 await self._run(self._sample_poll)
             except Exception as e:  # noqa: BLE001
                 if self._warn_once("sample"):
-                    logger.warning("[电费] 定时采样失败（不影响推送）: %s", e)
+                    self._lg("warning", "[电费] 定时采样失败（不影响推送）: %s", e)
 
     def _warn_once(self, key, gap=300):
         """同类告警 gap 秒内只记一次，避免网络抖动把日志刷满。"""
@@ -1789,7 +1764,7 @@ class ElecBillPlugin(Star):
                                        "ts": int(time.time())})
         sent_to = list(targets) if targets else self._targets()
         await self._send(msg, targets=sent_to, kind="日报")
-        logger.info("[电费] 日报已推送 %d 个目标", len(sent_to))
+        self._lg("info", "[电费] 日报已推送 %d 个目标", len(sent_to))
         return msg
 
     async def _watch_recharge(self, only_buyers=None, targets=None, rule_id=None):
@@ -1821,7 +1796,7 @@ class ElecBillPlugin(Star):
                 st["seen"] = base
             st["ts"] = _now_ts()
             self._save_state(st)
-            logger.info("[电费] 充值监控基线建立 %d 条", len(recnos))
+            self._lg("info", "[电费] 充值监控基线建立 %d 条", len(recnos))
             return []
         known = set(seen)
         fresh = [r for r in items if r["recNo"] not in known]
@@ -1843,7 +1818,7 @@ class ElecBillPlugin(Star):
         st["seen"] = tail
         st["ts"] = _now_ts()
         self._save_state(st)
-        logger.info("[电费] 充值提醒推送 %d 笔", len(sent))
+        self._lg("info", "[电费] 充值提醒推送 %d 笔", len(sent))
         return sent
 
     # ------------------------------------------------------------ 通用
@@ -1995,7 +1970,7 @@ class ElecBillPlugin(Star):
             self._snap_save("overview", snap)
             return self._ok(snap)
         except Exception as e:  # noqa: BLE001
-            logger.error("[电费] overview 失败: %s", e)
+            self._lg("error", "[电费] overview 失败: %s", e)
             return self._err("读取概览失败：%s" % e)
 
     async def api_money(self):
@@ -2008,7 +1983,7 @@ class ElecBillPlugin(Star):
                 start = d0.strftime("%Y-%m-%d %H:%M:%S")
             return self._ok(await self._run(self._money_stat, start))
         except Exception as e:  # noqa: BLE001
-            logger.error("[电费] money 失败: %s", e)
+            self._lg("error", "[电费] money 失败: %s", e)
             return self._ok({"ready": False, "reason": "error", "message": str(e)})
 
     async def api_settings(self):
@@ -2224,7 +2199,7 @@ class ElecBillPlugin(Star):
                     info = await self._run(ec.query_room, room)
                 except Exception as e:  # noqa: BLE001
                     # 拿不到实时电量也要能出预览，只是少一行「电量剩余」
-                    logger.warning("[电费] 预览时查询电量失败（继续）: %s", e)
+                    self._lg("warning", "[电费] 预览时查询电量失败（继续）: %s", e)
                     info = None
                 self._preview_cache = {"at": time.time(), "key": ckey,
                                        "room": room, "items": items, "info": info}
@@ -2275,7 +2250,7 @@ class ElecBillPlugin(Star):
                              "truncated": max(0, len(rows) - limit),
                              "targets": self._targets()})
         except Exception as e:  # noqa: BLE001
-            logger.error("[电费] 预览失败: %s", e)
+            self._lg("error", "[电费] 预览失败: %s", e)
             return self._err("预览失败：%s" % e)
 
     def _people(self, sel):
@@ -2393,7 +2368,7 @@ class ElecBillPlugin(Star):
             try:
                 info = await self._run(ec.query_room, room)
             except Exception as e:  # noqa: BLE001
-                logger.warning("[电费] 推送时查询电量失败（继续）: %s", e)
+                self._lg("warning", "[电费] 推送时查询电量失败（继续）: %s", e)
                 info = None
             mode = str(body.get("mode") or "").lower()
             if mode == "latest":
@@ -2446,7 +2421,7 @@ class ElecBillPlugin(Star):
                              "count": ok, "skipped": max(0, len(sel) - 50),
                              "failed": fail, "targets": targets})
         except Exception as e:  # noqa: BLE001
-            logger.error("[电费] 推送失败: %s", e)
+            self._lg("error", "[电费] 推送失败: %s", e)
             return self._err("推送失败：%s" % e)
 
     async def api_export(self):
@@ -2470,7 +2445,7 @@ class ElecBillPlugin(Star):
             return self._ok({"name": os.path.basename(path), "path": path,
                              "table": table, "count": len(sel)})
         except Exception as e:  # noqa: BLE001
-            logger.error("[电费] 导出失败: %s", e)
+            self._lg("error", "[电费] 导出失败: %s", e)
             return self._err("导出失败：%s" % e)
 
     async def api_download(self):

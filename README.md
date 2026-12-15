@@ -5,7 +5,7 @@
 <h1 align="center">无锡科技职业技术学院宿舍电费查询</h1>
 
 <p align="center">
-  AstrBot 插件 · <code>astrbot_plugin_wxsc_elec_bill</code> · 当前版本 <b>v3.1.7</b>
+  AstrBot 插件 · <code>astrbot_plugin_wxsc_elec_bill</code> · 当前版本 <b>v3.1.8</b>
 </p>
 
 <p align="center">
@@ -238,7 +238,7 @@ plugin_data/astrbot_plugin_wxsc_elec_bill/
 ├── samples.json      趋势采样点（累计用电量，4 分钟节流，保留 35 天）
 ├── snapshot.json    控制台首屏快照（数据 + 时间戳，打开秒开用）
 ├── room_ids.json    解析到的房间号缓存（查电先试缓存，不必每次重扫）
-├── runlog.jsonl     运行日志（JSON Lines，每天一个文件，滚动保留 7 天）
+├── runlog.jsonl     运行日志（JSON Lines，超过 2MB 自动滚动为 .1，只留最近两代）
 └── export/           导出的 Excel / Markdown
 ```
 
@@ -310,20 +310,20 @@ NapCat 地址可用 `napcat_url` 或环境变量 `NAPCAT_URL` / `NAPCAT_HTTP` �
 **日志**
 
 统一 `from astrbot.api import logger`，不把请求体、令牌或密钥写进日志。
+不 `import logging`，不使用 `logging.Handler` / `logging.Formatter`，不向插件 logger
+注册任何 handler，也不动 root logger 或全局级别。
 
-`import logging` 只用于让 `_RingHandler` 继承 `logging.Handler`、使用 `logging.Formatter`；
-不调用 `logging.basicConfig()`，不动 root logger，不设置全局级别，也不注册任何文件或网络 handler。
-
-控制台的「运行日志」需要在进程内留一份副本，所以给插件 logger 挂了一个**只读的内存环形缓冲**
-（`_RingHandler`，最多 600 条）：只把已产生的日志抄一份进内存，不改级别、不写文件、不发网络请求；
-重载插件时先摘掉旧 handler 再挂新的，不会越积越多。
+控制台的「运行日志」需要在进程内留一份副本：插件用**自建的内存环形缓冲**（最多 600 条）
+记录自己输出的日志（`_lg()` 同时写缓冲、追加保存到 `runlog.jsonl`，再经 `astrbot.api.logger` 输出），
+不依赖 `logging` 模块。
 
 ## 十一、版本历史
 
-> v3.0.0 → v3.1.7 之间修掉的每一个问题（症状 / 原因 / 修法）都写在 [CHANGELOG.md](CHANGELOG.md) 里，下表只列要点。
+> v3.0.0 → v3.1.8 之间修掉的每一个问题（症状 / 原因 / 修法）都写在 [CHANGELOG.md](CHANGELOG.md) 里，下表只列要点。
 
 | 版本 | 要点 |
 | --- | --- |
+| **v3.1.8** | 按上架审计反馈：**移除 `import logging` 与 `_RingHandler`**（`logging.Handler` 子类 / `logging.Formatter`），控制台「运行日志」改用自建内存环形缓冲（`_lg()` 写缓冲 + `runlog.jsonl`，再经 `astrbot.api.logger` 输出），不依赖 `logging` 模块；所有日志输出仍只来自 `astrbot.api.logger`。 |
 | **v3.1.7** | ① 推送目标改成**每条规则自己选**（规则编辑行内按渠道 / 群聊 / 私聊分组勾选，不勾=用默认目标），主面板不再有独立的「推送目标」区；② 「＋ 新增每日推送」「＋ 新增充值监控」合并为**「＋ 添加定时规则」**，类型在编辑行里用下拉切换；③ 充值监控间隔改为**按分钟填写**（最小 1 分钟），卡片上以「每 N 分钟」展示；④ 修多条充值监控规则只有第一条生效的问题（现在逐条按各自间隔、各自目标执行）；⑤ 规则字段容错：某条规则 `interval` / `times` 写坏不再连累整份列表；⑥ 修日报规则被停用仍显示「N 个时间点」、以及手动推送弹窗目标默认勾选失效的问题。 |
 | **v3.1.6** | ① 通知设置改为**推送任务规则列表**（开关 / 名称 / 时间点，可新增、编辑、删除，存 `notify_rules`，旧配置仍兼容）；② 电费查询改用**专用线程池**（3 线程），不再和平台消息收发挤同一个池子；③ 手动推送日报优先用 30 分钟内的快照；④ 充值监控默认间隔 300 → **600 秒**；⑤ `metadata.yaml` 支持平台增加 `weixin_oc`。 |
 | **v3.1.5** | 控制台**两级缓存**：进页面先画上一次的结果（localStorage + 后端 `snapshot.json` 快照，约 0.06 秒），再后台拉新数据覆盖，切回来约 1 秒出余额、房间、趋势、总电量与充值明细；日志加**鉴权拒绝过滤器**，超时那条只在真拒绝时输出；房间解析结果缓存 `room_ids.json`，启动到就绪约 3 秒。 |
